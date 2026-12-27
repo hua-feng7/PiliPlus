@@ -41,6 +41,18 @@ on:
                 default: true
                 type: boolean
 
+            build_libmpv_arm64:
+                description: "Build ARM64 libmpv with ANGLE"
+                required: false
+                default: false
+                type: boolean
+
+            libmpv_release_tag:
+                description: "Release tag for ARM64 ANGLE libmpv"
+                required: false
+                default: "libmpv-arm64-angle"
+                type: string
+
             build_linux_x64:
                 description: "Build Linux-x64"
                 required: false
@@ -171,12 +183,22 @@ jobs:
         with:
             tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
+    libmpv_arm64:
+        if: ${{ github.event.inputs.build_libmpv_arm64 == 'true' }}
+        uses: ./.github/workflows/build_libmpv_arm64.yml
+        permissions: write-all
+        with:
+            release_tag: ${{ github.event.inputs.libmpv_release_tag || 'libmpv-arm64-angle' }}
+            publish_release: true
+
     win_arm64:
-        if: ${{ github.event.inputs.build_win_arm64 == 'true' }}
+        needs: [libmpv_arm64]
+        if: ${{ !cancelled() && (needs.libmpv_arm64.result == 'success' || needs.libmpv_arm64.result == 'skipped') && github.event.inputs.build_win_arm64 == 'true' }}
         uses: ./.github/workflows/win_arm64.yml
         permissions: write-all
         with:
             tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+            libmpv_release_tag: ${{ github.event.inputs.libmpv_release_tag || 'libmpv-arm64-angle' }}
 
     linux_x64:
         if: ${{ github.event.inputs.build_linux_x64 == 'true' }}

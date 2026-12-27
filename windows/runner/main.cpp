@@ -24,13 +24,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   flutter::DartProject project(L"data");
 
-  // https://github.com/flutter/flutter/issues/188635
-  // https://github.com/flutter/flutter/issues/191050
-  // https://github.com/flutter/flutter/issues/191069
-  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
-
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
+
+  // Keep Impeller disabled by default for media_kit DXGI texture compatibility
+  // (see flutter/flutter#188635, #191050, #191069), while allowing runtime
+  // opt-in/out via env var or CLI flag for testing without rebuilding.
+  auto is_truthy_env = [](const wchar_t* name) {
+    wchar_t value[16] = {};
+    DWORD len = ::GetEnvironmentVariableW(name, value, 16);
+    if (len == 0 || len >= 16) {
+      return false;
+    }
+    return _wcsicmp(value, L"1") == 0 || _wcsicmp(value, L"true") == 0;
+  };
+  bool enable_impeller = false;
+  if (is_truthy_env(L"PILIPLUS_ENABLE_IMPELLER")) {
+    enable_impeller = true;
+  }
+  if (is_truthy_env(L"PILIPLUS_DISABLE_IMPELLER")) {
+    enable_impeller = false;
+  }
+  for (const auto& arg : command_line_arguments) {
+    if (arg == "--enable-impeller") {
+      enable_impeller = true;
+    } else if (arg == "--disable-impeller") {
+      enable_impeller = false;
+    }
+  }
+  project.set_impeller_switch(enable_impeller
+                                  ? flutter::ImpellerSwitch::Enabled
+                                  : flutter::ImpellerSwitch::Disabled);
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
