@@ -1,0 +1,195 @@
+name: Build for Windows ARM64
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "tag"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+
+jobs:
+  build-windows-arm64-app:
+    name: Release Windows ARM64
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          architecture: x64
+
+      - name: Switch Flutter Dart SDK to native Windows ARM64
+        shell: pwsh
+        run: |
+          Write-Host "PROCESSOR_ARCHITECTURE = $env:PROCESSOR_ARCHITECTURE"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "ARM64") {
+            throw "Expected native ARM64 runner, got: $env:PROCESSOR_ARCHITECTURE"
+          }
+          Remove-Item -Force "$env:FLUTTER_ROOT\bin\cache\engine-dart-sdk.stamp" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$env:FLUTTER_ROOT\bin\cache\dart-sdk" -ErrorAction SilentlyContinue
+          Remove-Item -Force "$env:FLUTTER_ROOT\bin\cache\flutter_tools.stamp" -ErrorAction SilentlyContinue
+          flutter --version
+          $dartVer = (dart --version 2>&1 | Out-String)
+          Write-Host $dartVer
+          if ($dartVer -notmatch "windows_arm64") {
+            throw "Expected windows_arm64 Dart SDK, got: $dartVer"
+          }
+
+      - name: Add fastforge and verify Inno Setup
+        shell: pwsh
+        run: |
+          dart pub global activate fastforge
+          $innoDir = $null
+          foreach ($candidate in @(
+            "C:\Program Files (x86)\Inno Setup 6",
+            "C:\Program Files\Inno Setup 6"
+          )) {
+            if (Test-Path (Join-Path $candidate "ISCC.exe")) {
+              $innoDir = $candidate
+              break
+            }
+          }
+          if (-not $innoDir) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $innoDir = Split-Path -Parent $cmd.Source
+            }
+          }
+          if (-not $innoDir) {
+            choco install innosetup -y
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6",
+              "C:\Program Files\Inno Setup 6"
+            )) {
+              if (Test-Path (Join-Path $candidate "ISCC.exe")) {
+                $innoDir = $candidate
+                break
+              }
+            }
+          }
+          if (-not $innoDir) {
+            throw "Inno Setup 6 (ISCC.exe) not found after installation"
+          }
+          Write-Host "Using Inno Setup at: $innoDir"
+          Copy-Item "windows/packaging/exe/ChineseSimplified.isl" (Join-Path $innoDir "Languages\ChineseSimplified.isl") -Force
+          Add-Content -Path $env:GITHUB_ENV -Value "INNO_SETUP_PATH=$innoDir"
+
+      - name: Set and Extract version
+        shell: pwsh
+        run: lib/scripts/build.ps1
+
+      - name: Apply Patch
+        shell: pwsh
+        run: lib/scripts/patch.ps1 windows
+
+      - name: Patch media_kit and Inno Setup for Windows ARM64
+        shell: pwsh
+        run: |
+          $pubCache = if ($env:PUB_CACHE) { $env:PUB_CACHE } else { "$env:LOCALAPPDATA\Pub\Cache" }
+          $cmakeFiles = Get-ChildItem -Path (Join-Path $pubCache "git") -Recurse -Filter "CMakeLists.txt" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*media_kit_libs_windows_video\windows\CMakeLists.txt" }
+          if (-not $cmakeFiles) {
+            throw "media_kit_libs_windows_video CMakeLists.txt not found under $pubCache\git"
+          }
+          foreach ($f in $cmakeFiles) {
+            Write-Host "Patching $($f.FullName)"
+            $txt = Get-Content -Path $f.FullName -Raw
+            $txt = $txt -replace 'file\(MD5 ', 'file(SHA256 '
+            $txt = $txt -replace 'set\(LIBMPV "mpv-dev-x86_64-20260607-git-43b14a4\.7z"\)', 'set(LIBMPV "mpv-dev-aarch64-20260607-git-43b14a4.7z")'
+            $txt = $txt -replace 'set\(LIBMPV_MD5 "b84900bbc6fcb995ca6a24f62bee671f"\)', 'set(LIBMPV_MD5 "9769066de97aed0b100d5f1eb002c7c47bc9808ea3ad26c19fd3fa47ea73f335")'
+            $txt = $txt -replace 'set\(ANGLE "ANGLE\.7z"\)', 'set(ANGLE "ANGLE_WINARM64.7z")'
+            $txt = $txt -replace 'set\(ANGLE_URL "https://github\.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1\.0\.1/ANGLE\.7z"\)', 'set(ANGLE_URL "https://github.com/talynone/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1.0.1/ANGLE_WINARM64.7z")'
+            $txt = $txt -replace 'set\(ANGLE_MD5 "e866f13e8d552348058afaafe869b1ed"\)', 'set(ANGLE_MD5 "151a9a191af3711cc90e1c415e0affc60854ed089fb3defdc8bbf023f3806083")'
+            $txt = $txt -replace '(TARGET "\$\{PROJECT_NAME\}_LIBMPV_EXTRACT"\r?\n)(\s+COMMAND)', "`$1    POST_BUILD`n`$2"
+            $txt = $txt -replace '(TARGET "\$\{PROJECT_NAME\}_ANGLE_EXTRACT"\r?\n)(\s+COMMAND)', "`$1    POST_BUILD`n`$2"
+            Set-Content -Path $f.FullName -Value $txt -NoNewline
+            Select-String -Path $f.FullName -Pattern '(LIBMPV|ANGLE|SHA256|POST_BUILD)' | ForEach-Object { Write-Host $_.Line }
+          }
+
+          $issPath = "windows/packaging/exe/inno_setup.iss"
+          $iss = Get-Content -Path $issPath -Raw
+          $iss = $iss -replace 'ArchitecturesAllowed=x64', 'ArchitecturesAllowed=arm64'
+          $iss = $iss -replace 'ArchitecturesInstallIn64BitMode=x64', 'ArchitecturesInstallIn64BitMode=arm64'
+          Set-Content -Path $issPath -Value $iss -NoNewline
+          Select-String -Path $issPath -Pattern 'Architectures' | ForEach-Object { Write-Host $_.Line }
+
+      - name: Build Windows ARM64
+        shell: pwsh
+        run: |
+          fastforge package --platform windows --targets exe --flutter-build-args="dart-define-from-file=pili_release.json,no-pub" --skip-clean
+
+      - name: Verify ARM64 PE Binaries
+        shell: pwsh
+        run: |
+          $releaseDir = "build/windows/arm64/runner/Release"
+          if (-not (Test-Path (Join-Path $releaseDir "piliplus.exe"))) {
+            throw "Expected ARM64 binary not found at $releaseDir\piliplus.exe"
+          }
+          $bad = @()
+          Get-ChildItem -Path $releaseDir -File | Where-Object { $_.Extension -in @('.exe', '.dll') } | ForEach-Object {
+            $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            $arch = switch ($machine) {
+              0xAA64 { "ARM64" }
+              0x8664 { "x64" }
+              0x014C { "x86" }
+              default { ("0x{0:X4}" -f $machine) }
+            }
+            Write-Host ("{0,-45} {1}" -f $_.Name, $arch)
+            if ($machine -ne 0xAA64) {
+              $bad += "$($_.Name) ($arch)"
+            }
+          }
+          if ($bad.Count -gt 0) {
+            throw "Non-ARM64 binaries detected in Release bundle: $($bad -join ', ')"
+          }
+
+      - name: Prepare Upload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "Release/PiliPlus-Win", "PiliPlus-Win-Setup" | Out-Null
+          Move-Item -Path "build/windows/arm64/runner/Release/*" -Destination "Release/PiliPlus-Win/"
+          $exe = Get-ChildItem -Path "dist" -Recurse -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) {
+            throw "No .exe installer found under dist/"
+          }
+          Move-Item -Path $exe.FullName -Destination "PiliPlus-Win-Setup/PiliPlus_windows_${{ env.version }}_arm64_setup.exe"
+
+      - name: Compress
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "Release/PiliPlus-Win" -DestinationPath "PiliPlus_windows_${{ env.version }}_arm64_portable.zip"
+
+      - name: Release
+        if: ${{ github.event.inputs.tag != '' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.tag }}
+          name: ${{ github.event.inputs.tag }}
+          files: |
+            PiliPlus_windows_*_arm64_portable.zip
+            PiliPlus-Win-Setup/PiliPlus_windows_*_arm64_setup.exe
+
+      - name: Upload windows file release
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: Windows-file-arm64-release
+          path: PiliPlus_windows_*_arm64_portable.zip
+
+      - name: Upload windows setup release
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: Windows-setup-arm64-release
+          path: PiliPlus-Win-Setup/PiliPlus_windows_*_arm64_setup.exe
