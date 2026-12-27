@@ -94,6 +94,28 @@ jobs:
       - name: Patch media_kit and Inno Setup for Windows ARM64
         shell: pwsh
         run: |
+          $sevenZ = (Get-Command 7z, 7za -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $sevenZ) {
+            foreach ($candidate in @(
+              "C:\Program Files\7-Zip\7z.exe",
+              "C:\Program Files (x86)\7-Zip\7z.exe"
+            )) {
+              if (Test-Path $candidate) {
+                $sevenZ = $candidate
+                break
+              }
+            }
+          }
+          if (-not $sevenZ) {
+            choco install 7zip -y
+            $sevenZ = "C:\Program Files\7-Zip\7z.exe"
+          }
+          if (-not (Test-Path $sevenZ)) {
+            throw "7z executable not found"
+          }
+          $sevenZCmake = $sevenZ -replace '\\', '/'
+          Write-Host "Using 7-Zip at: $sevenZCmake"
+
           $pubCache = if ($env:PUB_CACHE) { $env:PUB_CACHE } else { "$env:LOCALAPPDATA\Pub\Cache" }
           $cmakeFiles = Get-ChildItem -Path (Join-Path $pubCache "git") -Recurse -Filter "CMakeLists.txt" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -like "*media_kit_libs_windows_video\windows\CMakeLists.txt" }
@@ -109,10 +131,12 @@ jobs:
             $txt = $txt -replace 'set\(ANGLE "ANGLE\.7z"\)', 'set(ANGLE "ANGLE_WINARM64.7z")'
             $txt = $txt -replace 'set\(ANGLE_URL "https://github\.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1\.0\.1/ANGLE\.7z"\)', 'set(ANGLE_URL "https://github.com/talynone/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1.0.1/ANGLE_WINARM64.7z")'
             $txt = $txt -replace 'set\(ANGLE_MD5 "e866f13e8d552348058afaafe869b1ed"\)', 'set(ANGLE_MD5 "151a9a191af3711cc90e1c415e0affc60854ed089fb3defdc8bbf023f3806083")'
+            $txt = $txt -replace 'COMMAND "\$\{CMAKE_COMMAND\}" -E tar xzf "\\"\$\{LIBMPV_ARCHIVE\}\\""', "COMMAND `"$sevenZCmake`" x -y `"\`"`${LIBMPV_ARCHIVE}\`"`""
+            $txt = $txt -replace 'COMMAND "\$\{CMAKE_COMMAND\}" -E tar xzf "\\"\$\{ANGLE_ARCHIVE\}\\""', "COMMAND `"$sevenZCmake`" x -y `"\`"`${ANGLE_ARCHIVE}\`"`""
             $txt = $txt -replace '(TARGET "\$\{PROJECT_NAME\}_LIBMPV_EXTRACT"\r?\n)(\s+COMMAND)', "`$1    POST_BUILD`n`$2"
             $txt = $txt -replace '(TARGET "\$\{PROJECT_NAME\}_ANGLE_EXTRACT"\r?\n)(\s+COMMAND)', "`$1    POST_BUILD`n`$2"
             Set-Content -Path $f.FullName -Value $txt -NoNewline
-            Select-String -Path $f.FullName -Pattern '(LIBMPV|ANGLE|SHA256|POST_BUILD)' | ForEach-Object { Write-Host $_.Line }
+            Select-String -Path $f.FullName -Pattern '(LIBMPV|ANGLE|SHA256|POST_BUILD|7z)' | ForEach-Object { Write-Host $_.Line }
           }
 
           $issPath = "windows/packaging/exe/inno_setup.iss"
