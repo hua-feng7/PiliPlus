@@ -3,13 +3,8 @@ name: Build ARM64 libmpv with ANGLE
 on:
   workflow_call:
     inputs:
-      mpv_winbuild_repo:
-        description: "mpv-winbuild-cmake repository"
-        required: false
-        default: "bggRGjQaUbCoE/mpv-winbuild-cmake"
-        type: string
-      mpv_winbuild_ref:
-        description: "mpv-winbuild-cmake branch or tag"
+      mpv_ref:
+        description: "mpv-player/mpv branch or tag"
         required: false
         default: "master"
         type: string
@@ -25,13 +20,8 @@ on:
         type: boolean
   workflow_dispatch:
     inputs:
-      mpv_winbuild_repo:
-        description: "mpv-winbuild-cmake repository"
-        required: false
-        default: "bggRGjQaUbCoE/mpv-winbuild-cmake"
-        type: string
-      mpv_winbuild_ref:
-        description: "mpv-winbuild-cmake branch or tag"
+      mpv_ref:
+        description: "mpv-player/mpv branch or tag"
         required: false
         default: "master"
         type: string
@@ -54,110 +44,116 @@ jobs:
   build-libmpv-arm64:
     name: Build libmpv-2.dll (ARM64 + ANGLE)
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/winarm64-lgpl:latest
+    steps:
+      - name: Install ANGLE headers
+        run: |
+          set -euo pipefail
+          rm -rf angle-src
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/google/angle.git angle-src
+          git -C angle-src sparse-checkout set --no-cone include/EGL include/KHR
+          mkdir -p "$FFBUILD_PREFIX/include"
+          cp -a angle-src/include/EGL "$FFBUILD_PREFIX/include/"
+          cp -a angle-src/include/KHR "$FFBUILD_PREFIX/include/"
+          test -f "$FFBUILD_PREFIX/include/EGL/egl.h"
+          test -f "$FFBUILD_PREFIX/include/EGL/eglext.h"
+          test -f "$FFBUILD_PREFIX/include/EGL/eglext_angle.h"
+          echo "Installed ANGLE headers into $FFBUILD_PREFIX/include"
+
+      - name: Build static FFmpeg
+        run: |
+          set -euo pipefail
+          CFLAGS="${CFLAGS/-I${FFBUILD_PREFIX}\/include/-isystem${FFBUILD_PREFIX}/include}"
+          CXXFLAGS="${CXXFLAGS/-I${FFBUILD_PREFIX}\/include/-isystem${FFBUILD_PREFIX}/include}"
+          rm -rf ffmpeg
+          git clone --depth=1 https://github.com/FFmpeg/FFmpeg.git ffmpeg
+          cd ffmpeg
+          ./configure --prefix="$FFBUILD_PREFIX" --pkg-config-flags="--static" \
+            $FFBUILD_TARGET_FLAGS $FF_CONFIGURE \
+            --extra-cflags="$FF_CFLAGS" --extra-cxxflags="$FF_CXXFLAGS" \
+            --extra-libs="$FF_LIBS" --extra-ldflags="$FF_LDFLAGS" \
+            --extra-ldexeflags="$FF_LDEXEFLAGS" \
+            --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" \
+            --enable-static --disable-shared --disable-{doc,programs} \
+            --disable-{librav1e,librsvg,openal} || { tail -n 120 ffbuild/config.log; exit 1; }
+          make -j"$(nproc)"
+          make install
+
+      - name: Build ARM64 libmpv-2.dll with GL and ANGLE
+        run: |
+          set -euo pipefail
+          CFLAGS="${CFLAGS/-I${FFBUILD_PREFIX}\/include/-isystem${FFBUILD_PREFIX}/include}"
+          CXXFLAGS="${CXXFLAGS/-I${FFBUILD_PREFIX}\/include/-isystem${FFBUILD_PREFIX}/include}"
+          rm -rf mpv
+          git clone --depth=1 --branch "${{ inputs.mpv_ref || 'master' }}" https://github.com/mpv-player/mpv.git mpv
+          cd mpv
+          meson setup build \
+            --cross-file /cross.meson \
+            --buildtype=release \
+            --prefer-static \
+            --default-library=shared \
+            -Dc_link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv" \
+            -Dcpp_link_args="$FF_LIBS -L$FFBUILD_PREFIX/lib -liconv" \
+            -Dgpl=false \
+            -Dlibmpv=true \
+            -Dcplayer=false \
+            -Dlua=disabled \
+            -Djavascript=disabled \
+            -Dvapoursynth=disabled \
+            -Dopenal=disabled \
+            -Dgl=enabled \
+            -Degl-angle=enabled \
+            -Degl-angle-win32=enabled \
+            -D{amf,d3d11,iconv,lcms2,libbluray,libcurl,shaderc,spirv-cross,vulkan,zimg}=enabled
+          meson compile -C build
+
+      - name: Print meson log on failure
+        if: failure()
+        run: |
+          tail -n 120 mpv/build/meson-logs/meson-log.txt || true
+
+      - name: Stage and strip libmpv artifact
+        run: |
+          set -euo pipefail
+          rm -rf artifact-libmpv
+          mkdir -p artifact-libmpv/include/mpv
+          cp -p mpv/build/libmpv-2.dll mpv/build/libmpv.dll.a mpv/LICENSE.LGPL artifact-libmpv/
+          cp -p mpv/include/mpv/*.h artifact-libmpv/include/mpv/
+          "${FFBUILD_CROSS_PREFIX}strip" artifact-libmpv/libmpv-2.dll
+          grep -aF -- "-Dgl=enabled" artifact-libmpv/libmpv-2.dll | head -n 1
+          grep -aF -- "-Degl-angle=enabled" artifact-libmpv/libmpv-2.dll | head -n 1
+          grep -aF -- "egl-angle" artifact-libmpv/libmpv-2.dll | head -n 1
+          ls -lh artifact-libmpv/
+
+      - name: Upload raw libmpv artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-arm64-angle-raw
+          path: artifact-libmpv/*
+          retention-days: 7
+
+  publish:
+    name: Verify, Package, and Publish ARM64 ANGLE libmpv
+    needs: build-libmpv-arm64
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    container:
-      image: docker://ghcr.io/shinchiro/archlinux:latest
     steps:
-      - name: Setup git config
-        run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config --global pull.rebase true
-          git config --global rebase.autoStash true
-          git config --global fetch.prune true
-          git config --global --add safe.directory "$PWD"
-
-      - name: Clone mpv-winbuild-cmake
-        run: |
-          rm -rf mpv-winbuild-cmake
-          git clone --depth=1 --branch "${{ inputs.mpv_winbuild_ref || 'master' }}" \
-            "https://github.com/${{ inputs.mpv_winbuild_repo || 'bggRGjQaUbCoE/mpv-winbuild-cmake' }}.git" \
-            mpv-winbuild-cmake
-          git config --global --add safe.directory "$PWD/mpv-winbuild-cmake"
-
-      - name: Enable GL and ANGLE for aarch64
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          p = Path("mpv-winbuild-cmake/cmake/packages_check.cmake")
-          text = p.read_text(encoding="utf-8")
-          pattern = re.compile(
-              r'(elseif\(TARGET_CPU STREQUAL "aarch64"\).*?)set\(mpv_gl "-Dgl=disabled -Degl-angle=disabled"\)',
-              re.DOTALL,
-          )
-          new_text, count = pattern.subn(
-              r'\1set(mpv_gl "-Dgl=enabled -Degl-angle=enabled")',
-              text,
-              count=1,
-          )
-          if count != 1:
-              raise SystemExit("Failed to patch aarch64 mpv_gl setting in cmake/packages_check.cmake")
-          p.write_text(new_text, encoding="utf-8")
-          PY
-          grep -A 10 'TARGET_CPU STREQUAL "aarch64"' mpv-winbuild-cmake/cmake/packages_check.cmake | grep -F 'set(mpv_gl "-Dgl=enabled -Degl-angle=enabled")'
-
-      - name: Restore clang sysroot cache
-        uses: actions/cache/restore@v4
+      - name: Download raw libmpv artifact
+        uses: actions/download-artifact@v4
         with:
-          path: mpv-winbuild-cmake/clang_root
-          key: libmpv-arm64-angle-v1-clang_root-${{ github.run_id }}
-          restore-keys: |
-            libmpv-arm64-angle-v1-clang_root-
-
-      - name: Restore source packages cache
-        uses: actions/cache/restore@v4
-        with:
-          path: mpv-winbuild-cmake/src_packages
-          key: libmpv-arm64-angle-v1-src_packages-${{ github.run_id }}
-          restore-keys: |
-            libmpv-arm64-angle-v1-src_packages-
-
-      - name: Restore aarch64 build cache
-        uses: actions/cache/restore@v4
-        with:
-          path: mpv-winbuild-cmake/build_aarch64
-          key: libmpv-arm64-angle-v1-build_aarch64-${{ github.run_id }}
-          restore-keys: |
-            libmpv-arm64-angle-v1-build_aarch64-
-
-      - name: Configure and build ARM64 libmpv with ANGLE
-        working-directory: mpv-winbuild-cmake
-        run: |
-          cmake -DTARGET_ARCH=aarch64-w64-mingw32 \
-                -DCOMPILER_TOOLCHAIN=clang \
-                -DCMAKE_INSTALL_PREFIX="$PWD/clang_root" \
-                -DMINGW_INSTALL_PREFIX="$PWD/build_aarch64/aarch64-w64-mingw32" \
-                -DSINGLE_SOURCE_LOCATION="$PWD/src_packages" \
-                -DRUSTUP_LOCATION="$PWD/clang_root/install_rustup" \
-                -DENABLE_CCACHE=ON \
-                -DCLANG_PACKAGES_LTO=ON \
-                -G Ninja --fresh -B build_aarch64 -S "$PWD"
-          ninja -C build_aarch64 download || true
-          ninja -C build_aarch64 update
-          ninja -C build_aarch64 mpv
-          ninja -C build_aarch64 mpv-packaging
+          name: libmpv-arm64-angle-raw
+          path: artifact-libmpv
 
       - name: Verify ARM64 PE and GL/ANGLE flags
         run: |
-          ARCHIVE=$(find mpv-winbuild-cmake/build_aarch64 -maxdepth 2 -type f -name 'mpv-dev-aarch64-*.7z' | head -n 1)
-          if [[ -z "$ARCHIVE" ]]; then
-            echo "ERROR: mpv-dev-aarch64-*.7z not found"
-            exit 1
-          fi
-          echo "Found archive: $ARCHIVE"
-
-          rm -rf verify_extract out
-          mkdir -p verify_extract out
-          7z x -y "$ARCHIVE" -overify_extract libmpv-2.dll
-
+          set -euo pipefail
           python3 - <<'PY'
           import struct
           from pathlib import Path
 
-          data = Path("verify_extract/libmpv-2.dll").read_bytes()
+          data = Path("artifact-libmpv/libmpv-2.dll").read_bytes()
           pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
           machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
           print(f"libmpv-2.dll PE Machine = 0x{machine:04X}")
@@ -165,95 +161,39 @@ jobs:
               raise SystemExit(f"Expected ARM64 (0xAA64), got 0x{machine:04X}")
           PY
 
-          DLL_STRINGS=$(strings verify_extract/libmpv-2.dll)
+          DLL_STRINGS=$(strings artifact-libmpv/libmpv-2.dll)
           echo "$DLL_STRINGS" | grep -F -- "-Dgl=enabled" | head -n 3
           echo "$DLL_STRINGS" | grep -F -- "-Degl-angle=enabled" | head -n 3
+          echo "$DLL_STRINGS" | grep -F -- "egl-angle" | head -n 3
           if echo "$DLL_STRINGS" | grep -qF -- "-Degl-angle=disabled"; then
             echo "ERROR: -Degl-angle=disabled found in libmpv-2.dll!"
             exit 1
           fi
 
-          cp "$ARCHIVE" out/mpv-dev-aarch64-angle.7z
+      - name: Package 7z and compute SHA256
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd artifact-libmpv && 7z a -m0=lzma2 -mx=9 ../out/mpv-dev-aarch64-angle.7z .)
           sha256sum out/mpv-dev-aarch64-angle.7z | awk '{print $1}' > out/mpv-dev-aarch64-angle.7z.sha256
           ls -lh out/
           cat out/mpv-dev-aarch64-angle.7z.sha256
 
-      - name: Collect build logs on failure
-        if: failure()
-        run: |
-          mkdir -p build_aarch64_logs
-          find mpv-winbuild-cmake/build_aarch64 -type f \( -iname "*-*.log" -o -wholename "*/ffbuild/config.log" \) \
-            -exec cp -f --parents {} build_aarch64_logs/ \; || true
-          7z a -m0=lzma2 -mx=9 -ms=on logs.7z build_aarch64_logs || true
-
-      - name: Upload failure logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: libmpv-arm64-angle-logs
-          path: logs.7z
-          retention-days: 3
-
-      - name: Upload libmpv artifact
+      - name: Upload packaged libmpv artifact
         uses: actions/upload-artifact@v4
         with:
           name: mpv-dev-aarch64-angle
           path: out/*
           retention-days: 14
 
-      - name: Clean mpv build output before saving cache
-        if: always()
-        working-directory: mpv-winbuild-cmake
-        run: |
-          rm -rf build_aarch64/mpv*.7z build_aarch64/mpv-package build_aarch64/mpv-dev build_aarch64/mpv-debug || true
-
-      - name: Save clang sysroot cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: mpv-winbuild-cmake/clang_root
-          key: libmpv-arm64-angle-v1-clang_root-${{ github.run_id }}
-
-      - name: Save source packages cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: mpv-winbuild-cmake/src_packages
-          key: libmpv-arm64-angle-v1-src_packages-${{ github.run_id }}
-
-      - name: Save aarch64 build cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: mpv-winbuild-cmake/build_aarch64
-          key: libmpv-arm64-angle-v1-build_aarch64-${{ github.run_id }}
-
-  publish:
-    name: Publish ARM64 ANGLE libmpv Release
-    needs: build-libmpv-arm64
-    if: ${{ inputs.publish_release }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: mpv-dev-aarch64-angle
-          path: out
-
-      - name: List release assets
-        run: |
-          ls -lh out/
-          cat out/mpv-dev-aarch64-angle.7z.sha256
-
       - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || 'libmpv-arm64-angle' }}
           name: ${{ inputs.release_tag || 'libmpv-arm64-angle' }}
           body: |
-            Automated ARM64 (`aarch64-w64-mingw32`) `libmpv-2.dll` build with `-Dgl=enabled -Degl-angle=enabled`.
+            Automated ARM64 (`aarch64-w64-mingw32`) `libmpv-2.dll` build with `-Dgl=enabled -Degl-angle=enabled -Degl-angle-win32=enabled` using `ghcr.io/ffmpeg-builds/ffmpeg-builds/winarm64-lgpl`.
             SHA256 is stored in `mpv-dev-aarch64-angle.7z.sha256`.
           files: out/mpv-dev-aarch64-angle.7z*
           prerelease: true
