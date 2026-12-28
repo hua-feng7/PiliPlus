@@ -317,6 +317,36 @@ jobs:
             Write-Host "Patched $($af.FullName) successfully."
           }
 
+          $voFiles = Get-ChildItem -Path (Join-Path $pubCache "git") -Recurse -Filter "video_output.cc" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*media_kit_video\windows\video_output.cc" }
+          if (-not $voFiles) {
+            throw "media_kit_video video_output.cc not found under $pubCache\git"
+          }
+          foreach ($vf in $voFiles) {
+            Write-Host "Patching $($vf.FullName) to set gpu-hwdec-interop=d3d11-egl"
+            $voTxt = (Get-Content -Path $vf.FullName -Raw) -replace "`r`n", "`n"
+            $oldVo = @"
+              mpv_set_option_string(handle_, "video-sync", "audio");
+              mpv_set_option_string(handle_, "video-timing-offset", "0");
+          "@
+            $newVo = @"
+              mpv_set_option_string(handle_, "video-sync", "audio");
+              mpv_set_option_string(handle_, "video-timing-offset", "0");
+              // Avoid mpv probing dxva2-egl under ANGLE (which fails on D3D9on12/vkd3d
+              // and corrupts ANGLE's singleton EGLDisplay, causing EGL_BAD_PARAMETER
+              // crashes on ANGLESurfaceManager::SetSize). Keep d3d11-egl zero-copy.
+              mpv_set_option_string(handle_, "gpu-hwdec-interop", "d3d11-egl");
+          "@
+            $oldVo = $oldVo -replace "`r`n", "`n"
+            $newVo = $newVo -replace "`r`n", "`n"
+            if (-not $voTxt.Contains($oldVo)) {
+              throw "Expected video-sync/video-timing-offset block not found in $($vf.FullName)"
+            }
+            $voTxt = $voTxt.Replace($oldVo, $newVo)
+            Set-Content -Path $vf.FullName -Value $voTxt -NoNewline
+            Write-Host "Patched $($vf.FullName) successfully."
+          }
+
           $issPath = "windows/packaging/exe/inno_setup.iss"
           $iss = Get-Content -Path $issPath -Raw
           $iss = $iss -replace 'ArchitecturesAllowed=x64', 'ArchitecturesAllowed=arm64'
