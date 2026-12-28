@@ -369,6 +369,10 @@ jobs:
               // and corrupts ANGLE's singleton EGLDisplay, causing EGL_BAD_PARAMETER
               // crashes on ANGLESurfaceManager::SetSize). Keep d3d11-egl zero-copy.
               mpv_set_option_string(handle_, "gpu-hwdec-interop", "d3d11-egl");
+              // Restrict zero-copy d3d11va to verified codecs on Windows ARM64 Adreno
+              // 740 (HEVC/AV1 trigger GL_CONTEXT_LOST 0x507 & black frames under
+              // adreno740_d3d11umd.dll 2.19.26.0; H.264 is verified 100% clean).
+              mpv_set_option_string(handle_, "hwdec-codecs", "h264,vp9");
           "@
             $oldVo = $oldVo -replace "`r`n", "`n"
             $newVo = $newVo -replace "`r`n", "`n"

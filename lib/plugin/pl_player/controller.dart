@@ -477,7 +477,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       : Pref.defaultVideoQa;
   late int cacheAudioQa = Pref.defaultAudioQa;
   bool enableHeart = true;
-  late final String? hwdec = Pref.enableHA ? Pref.hardwareDecoding : null;
+  late final String? hwdec = Pref.enableHA
+      ? (Platform.isWindows && Pref.hardwareDecoding == 'd3d11va-copy'
+            ? 'd3d11va,d3d11va-copy'
+            : Pref.hardwareDecoding)
+      : null;
 
   late final progressType = Pref.btmProgressBehavior;
   late final enableQuickDouble = Pref.enableQuickDouble;
