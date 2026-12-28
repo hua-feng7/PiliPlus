@@ -251,7 +251,10 @@ jobs:
             MakeCurrent(true);
             callback();
             SwapBuffers();
-            MakeCurrent(false);
+            // Keep EGL context current on media_kit's single ThreadPool(1) worker
+            // thread so libplacebo (gpu-next) does not hit "Failed creating
+            // framebuffer" / "Failed initializing plane texture" and leak VRAM
+            // when preparing frames between Draw() calls.
             ::WaitForSingleObject(mutex_, INFINITE);
             if (d3d_11_device_context_ != nullptr &&
                 d3d_11_texture_2D_ != nullptr &&
@@ -313,6 +316,36 @@ jobs:
               throw "Expected CleanUp texture release block not found in $($af.FullName)"
             }
             $asm = $asm.Replace($oldCleanTex, $newCleanTex)
+
+            $oldBind = @"
+            if (surface_ == EGL_NO_SURFACE) {
+              FAIL("eglCreatePbufferFromClientBuffer");
+            }
+            GLuint t;
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            eglBindTexImage(display_, surface_, EGL_BACK_BUFFER);
+          "@
+            $newBind = @"
+            if (surface_ == EGL_NO_SURFACE) {
+              FAIL("eglCreatePbufferFromClientBuffer");
+            }
+            // Bind the new EGLSurface BEFORE glGenTextures/eglBindTexImage; calling
+            // them while CleanUp(false) has EGL_NO_SURFACE current leaves FBO 0
+            // black after ANGLESurfaceManager::SetSize().
+            MakeCurrent(true);
+            GLuint t;
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            eglBindTexImage(display_, surface_, EGL_BACK_BUFFER);
+          "@
+            $oldBind = $oldBind -replace "`r`n", "`n"
+            $newBind = $newBind -replace "`r`n", "`n"
+            if (-not $asm.Contains($oldBind)) {
+              throw "Expected CreateAndBindEGLSurface bind block not found in $($af.FullName)"
+            }
+            $asm = $asm.Replace($oldBind, $newBind)
+
             Set-Content -Path $af.FullName -Value $asm -NoNewline
             Write-Host "Patched $($af.FullName) successfully."
           }
